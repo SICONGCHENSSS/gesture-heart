@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Gesture Heart 3D</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+
+<style>
+html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+    touch-action: none;
+    font-family: Arial, "Microsoft YaHei", sans-serif;
+}
+
+#video {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    width: 120px;
+    border: 2px solid rgba(255,255,255,0.9);
+    border-radius: 10px;
+    z-index: 20;
+    transform: scaleX(-1); /* 前置预览镜像 */
+    background: #111;
+}
+
+#status {
+    position: absolute;
+    top: 145px;
+    left: 10px;
+    z-index: 30;
+    color: #fff;
+    font-size: 14px;
+    line-height: 1.5;
+    background: rgba(0,0,0,0.55);
+    padding: 8px 10px;
+    border-radius: 10px;
+    max-width: 230px;
+    border: 1px solid rgba(255,255,255,0.12);
+    backdrop-filter: blur(2px);
+}
+
+#tip {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    z-index: 30;
+    color: rgba(255,255,255,0.75);
+    font-size: 12px;
+    background: rgba(0,0,0,0.35);
+    padding: 6px 8px;
+    border-radius: 8px;
+}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+</head>
+<body>
+
+<video id="video" autoplay playsinline muted></video>
+<div id="status">正在启动...</div>
+<div id="tip">张开手 2 秒打开｜合拢手 2 秒缩小</div>
+
+<script>
+const videoEl = document.getElementById("video");
+const statusEl = document.getElementById("status");
+
+/* =========================
+   交互状态
+========================= */
+let handOpen = false;
+let handX = 0.5;
+let handY = 0.5;
+let handRoll = 0;
+
+let openAmount = 0;                // 0 = 最小，1 = 最大
+let lastTime = performance.now();
+const OPEN_CLOSE_SECONDS = 2.0;    // 打开/收缩固定 2 秒
+
+/* =========================
+   Three.js 场景
+========================= */
+const scene = new THREE.Scene();
+
+const sceneCamera = new THREE.PerspectiveCamera(
+    75,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    1000
+);
+sceneCamera.position.z = 58;
+
+const renderer = new THREE.WebGLRenderer({
+    antialias: true,
+    alpha: false
+});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setClearColor(0x000000, 1);
+document.body.appendChild(renderer.domElement);
+
+/* =========================
+   立体心形粒子数据
+   方向：规整、均匀亮度、多层
+========================= */
+function heartPoint(t) {
+    // 经典爱心曲线
+    const x = 16 * Math.pow(Math.sin(t), 3);
+    const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
+    return { x, y };
+}
+
+const openList = [];
+const closedList = [];
+
+/*
+  结构思路：
+  - 多个“深度切片”形成立体厚度
+  - 每个切片再做 3 层缩放，形成多层心形
+  - 点均匀分布，亮度统一，不做中心爆亮
+*/
+const sliceCount = 28;                 // 深度切片数量
+const pointsPerSlice = 48;             // 每个切片上的点数
+const shellScales = [1.00, 0.78, 0.56];// 多层心形
+const maxDepth = 10.5;                 // 心形厚度
+const baseScale = 1.8;                // 心形整体大小
+
+for (let s = 0; s < sliceCount; s++) {
+    const z = -maxDepth + (2 * maxDepth * s) / (sliceCount - 1);
+    const depthRatio = z / maxDepth;
+
+    // 越靠前后两侧，切片稍小；中间最大
+    const depthScale = Math.sqrt(Math.max(0.16, 1 - depthRatio * depthRatio));
+
+    for (let shell = 0; shell < shellScales.length; shell++) {
+        const shellScale = shellScales[shell];
+
+        for (let p = 0; p < pointsPerSlice; p++) {
+            // 加一点相位偏移，让层与层更自然，但仍保持规整
+            const t = ((p / pointsPerSlice) * Math.PI * 2) + (s % 2) * 0.03 + shell * 0.015;
+            const hp = heartPoint(t);
+
+            const finalScale = baseScale * shellScale * depthScale;
+
+            const x = hp.x * finalScale;
+            const y = hp.y * finalScale;
+            const zz = z;
+
+            // 打开状态：完整 3D 心形
+            openList.push(x, y, zz);
+
+            // 收缩状态：缩成更小的心形，不缩成一个死点
+            closedList.push(x * 0.10, y * 0.10, zz * 0.10);
+        }
+    }
+}
+
+const particleCount = openList.length / 3;
+const positions = new Float32Array(openList.length);
+const openPositions = new Float32Array(openList);
+const closedPositions = new Float32Array(closedList);
+
+// 初始为收缩状态
+for (let i = 0; i < positions.length; i++) {
+    positions[i] = closedPositions[i];
+}
+
+const geometry = new THREE.BufferGeometry();
+geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+const material = new THREE.PointsMaterial({
+    color: 0xff4fa1,
+    size: 0.34,           // 粒子不要太小
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0.95,
+    depthWrite: false
+});
+
+const heartCloud = new THREE.Points(geometry, material);
+scene.add(heartCloud);
+
+/* =========================
+   动画
+========================= */
+function animate(now) {
+    requestAnimationFrame(animate);
+
+    const delta = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+
+    // 固定 2 秒打开 / 2 秒收缩
+    const speed = delta / OPEN_CLOSE_SECONDS;
+    if (handOpen) {
+        openAmount += speed;
+    } else {
+        openAmount -= speed;
+    }
+    openAmount = Math.max(0, Math.min(1, openAmount));
+
+    // 平滑曲线，避免机械感
+    const t = openAmount * openAmount * (3 - 2 * openAmount);
+
+    const arr = geometry.attributes.position.array;
+    for (let i = 0; i < arr.length; i += 3) {
+        arr[i]     = closedPositions[i]     + (openPositions[i]     - closedPositions[i])     * t;
+        arr[i + 1] = closedPositions[i + 1] + (openPositions[i + 1] - closedPositions[i + 1]) * t;
+        arr[i + 2] = closedPositions[i + 2] + (openPositions[i + 2] - closedPositions[i + 2]) * t;
+    }
+    geometry.attributes.position.needsUpdate = true;
+
+    // 手部控制旋转
+    // 因为视频预览镜像了，所以这里也按镜像方向做，视觉更自然
+    const targetRotY = (handX - 0.5) * 3.0;
+    const targetRotX = (handY - 0.5) * 2.1;
+    const targetRotZ = handRoll * 1.0;
+
+    heartCloud.rotation.y += (targetRotY - heartCloud.rotation.y) * 0.08;
+    heartCloud.rotation.x += (targetRotX - heartCloud.rotation.x) * 0.08;
+    heartCloud.rotation.z += (targetRotZ - heartCloud.rotation.z) * 0.08;
+
+    // 轻微自动转动，让画面更灵动
+    heartCloud.rotation.y += 0.0022;
+
+    renderer.render(scene, sceneCamera);
+}
+requestAnimationFrame(animate);
+
+/* =========================
+   手势识别
+========================= */
+function distance(a, b) {
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
+function angleBetween(a, b) {
+    return Math.atan2(b.y - a.y, b.x - a.x);
+}
+
+const hands = new Hands({
+    locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }
+});
+
+hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 0,
+    minDetectionConfidence: 0.55,
+    minTrackingConfidence: 0.55
+});
+
+hands.onResults((results) => {
+    handOpen = false;
+
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const lm = results.multiHandLandmarks[0];
+
+        // 手掌中心附近，用来控制上下左右旋转
+        handX = lm[9].x;
+        handY = lm[9].y;
+
+        // 手腕转动：用食指根部和小指根部连线判断
+        handRoll = angleBetween(lm[5], lm[17]);
+
+        // 张开 / 合拢：用四个指尖到手腕平均距离判断
+        const wrist = lm[0];
+        const d8 = distance(lm[8], wrist);
+        const d12 = distance(lm[12], wrist);
+        const d16 = distance(lm[16], wrist);
+        const d20 = distance(lm[20], wrist);
+        const avgFingerDistance = (d8 + d12 + d16 + d20) / 4;
+
+        // 阈值可调：越小越容易判定为张开
+        if (avgFingerDistance > 0.27) {
+            handOpen = true;
+        } else {
+            handOpen = false;
+        }
+
+        statusEl.innerHTML =
+            "识别到手<br>" +
+            (handOpen ? "状态：张开 / 2秒打开" : "状态：合拢 / 2秒缩小") +
+            "<br>形态：规整立体心形" +
+            "<br>粒子数：" + particleCount;
+    } else {
+        statusEl.innerHTML =
+            "没有识别到手<br>请把手掌正对摄像头";
+    }
+});
+
+/* =========================
+   启动摄像头
+========================= */
+const cam = new Camera(videoEl, {
+    onFrame: async () => {
+        await hands.send({ image: videoEl });
+    },
+    width: 640,
+    height: 480
+});
+
+cam.start();
+
+/* =========================
+   自适应屏幕
+========================= */
+window.addEventListener("resize", () => {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    sceneCamera.aspect = window.innerWidth / window.innerHeight;
+    sceneCamera.updateProjectionMatrix();
+});
+</script>
+
+</body>
+</html>
